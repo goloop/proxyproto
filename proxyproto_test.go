@@ -242,7 +242,7 @@ func TestLocal(t *testing.T) {
 		_ = ln.Close()
 	}
 	long := append([]byte(signature), 0x20, 0x00, 0xff, 0xff)
-	if _, _, err := readV2(bytes.NewReader(long)); !errors.Is(err, ErrHeader) {
+	if _, _, err := readV2(bytes.NewReader(long), true); !errors.Is(err, ErrHeader) {
 		t.Fatal(err)
 	}
 }
@@ -332,4 +332,27 @@ func FuzzRead(f *testing.F) {
 			t.Fatal(h)
 		}
 	})
+}
+
+// A LOCAL command that is not allowed is refused on its fixed part alone:
+// the block it announces is neither waited for nor taken from the stream.
+func TestLocalRefusedEarly(t *testing.T) {
+	fixed := append([]byte(signature), 0x20, 0x00, 0x00, 0x01)
+
+	if _, err := ReadV2(bytes.NewReader(fixed)); !errors.Is(err, ErrHeader) {
+		t.Fatalf("fixed part only: %v", err)
+	}
+	r := bytes.NewReader(append(append([]byte{}, fixed...), 'x'))
+	if _, err := ReadV2(r); !errors.Is(err, ErrHeader) || r.Len() != 1 {
+		t.Fatalf("with the block: %v, %d bytes left", err, r.Len())
+	}
+
+	// When it is allowed the whole block belongs to the header.
+	if _, _, err := readV2(bytes.NewReader(fixed), true); !errors.Is(err, io.EOF) {
+		t.Fatalf("allowed, block missing: %v", err)
+	}
+	r = bytes.NewReader(append(append([]byte{}, fixed...), 'x', 'y'))
+	if _, local, err := readV2(r, true); err != nil || !local || r.Len() != 1 {
+		t.Fatalf("allowed: %v, local %v, %d bytes left", err, local, r.Len())
+	}
 }

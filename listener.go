@@ -104,13 +104,11 @@ func (cfg Config) accept(c net.Conn) (*Conn, error) {
 	if e := c.SetReadDeadline(time.Now().Add(cfg.Timeout)); e != nil {
 		return nil, e
 	}
-	h, local, e := readV2(c)
+	h, local, e := readV2(c, cfg.AllowLocal)
 	if e != nil {
 		return nil, e
 	}
 	switch {
-	case local && !cfg.AllowLocal:
-		return nil, ErrHeader
 	case local:
 		h.Source = netip.AddrPortFrom(ip, peer.AddrPort().Port())
 		if own, ok := c.LocalAddr().(*net.TCPAddr); ok && own != nil {

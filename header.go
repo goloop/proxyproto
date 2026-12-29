@@ -35,16 +35,15 @@ type Header struct {
 // IPv4-mapped IPv6 addresses are reported as plain IPv4.
 // Check the proxy's actual address before calling this function.
 func ReadV2(r io.Reader) (Header, error) {
-	h, local, err := readV2(r)
-	if err == nil && local {
-		return Header{}, ErrHeader
-	}
+	h, _, err := readV2(r, false)
 	return h, err
 }
 
-// readV2 also accepts the LOCAL command. Its address block and TLVs are
-// consumed and ignored, and the returned header is empty.
-func readV2(r io.Reader) (h Header, local bool, err error) {
+// readV2 also accepts the LOCAL command when allowLocal is set. Its address
+// block and TLVs are then consumed and ignored, and the returned header is
+// empty. A LOCAL command that is not allowed is refused as soon as its fixed
+// part has been read: nothing after it is waited for or taken from r.
+func readV2(r io.Reader, allowLocal bool) (h Header, local bool, err error) {
 	var head [16]byte
 	if _, err := io.ReadFull(r, head[:]); err != nil {
 		return h, false, err
@@ -57,6 +56,9 @@ func readV2(r io.Reader) (h Header, local bool, err error) {
 		return h, false, ErrHeader
 	}
 	if head[12] == 0x20 {
+		if !allowLocal {
+			return h, false, ErrHeader
+		}
 		_, err = io.CopyN(io.Discard, r, int64(size))
 		return h, err == nil, err
 	}
