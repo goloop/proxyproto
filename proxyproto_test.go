@@ -8,6 +8,8 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -60,7 +62,7 @@ func TestRefusals(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	for _, src := range []string{"::", "::ffff:192.0.2.1", "ff02::1"} {
+	for _, src := range []string{"::", "::ffff:0.0.0.0", "::ffff:224.0.0.1", "ff02::1"} {
 		if _, e := ReadV2(bytes.NewReader(preface(src, "2001:db8::2", 25))); !errors.Is(e, ErrHeader) {
 			t.Fatal(e)
 		}
@@ -190,6 +192,132 @@ func TestTimeout(t *testing.T) {
 	_ = base.Close()
 	if _, e = ln.Accept(); e == nil {
 		t.Fatal("listener failure hidden")
+	}
+}
+
+func TestMappedAddresses(t *testing.T) {
+	h, err := ReadV2(bytes.NewReader(preface("::ffff:192.0.2.1", "::ffff:192.0.2.2", 25)))
+	if err != nil || h.Source.String() != "192.0.2.1:52714" || h.Destination.String() != "192.0.2.2:25" {
+		t.Fatal(h, err)
+	}
+	h, err = ReadV2(bytes.NewReader(preface("::ffff:192.0.2.1", "2001:db8::2", 25)))
+	if err != nil || !h.Source.Addr().Is4() || !h.Destination.Addr().Is6() {
+		t.Fatal(h, err)
+	}
+}
+
+func TestLocal(t *testing.T) {
+	probe := append([]byte(signature), 0x20, 0x00, 0, 3, 4, 0, 0)
+	if _, err := ReadV2(bytes.NewReader(probe)); !errors.Is(err, ErrHeader) {
+		t.Fatal(err)
+	}
+	for _, allow := range []bool{false, true} {
+		cfg := loopback()
+		cfg.AllowLocal = allow
+		ln, err := NewListener(listen(t), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer := client(t, ln.Addr().String(), append(bytes.Clone(probe), "hi"...))
+		if !allow {
+			client(t, ln.Addr().String(), append(v4(), "ok"...))
+		}
+		first, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := first.(*Conn)
+		b := make([]byte, 2)
+		if _, err = io.ReadFull(c, b); err != nil {
+			t.Fatal(err)
+		}
+		if !allow {
+			if c.Local() || string(b) != "ok" {
+				t.Fatal("LOCAL accepted without the option")
+			}
+		} else if !c.Local() || string(b) != "hi" || c.RemoteAddr().String() != peer.LocalAddr().String() || c.Header().Destination.String() != ln.Addr().String() {
+			t.Fatal(c.Local(), string(b), c.RemoteAddr(), c.Header())
+		}
+		_ = first.Close()
+		_ = ln.Close()
+	}
+	long := append([]byte(signature), 0x20, 0x00, 0xff, 0xff)
+	if _, _, err := readV2(bytes.NewReader(long)); !errors.Is(err, ErrHeader) {
+		t.Fatal(err)
+	}
+}
+
+type busy struct{}
+
+func (busy) Error() string   { return "too many open files" }
+func (busy) Temporary() bool { return true }
+func (busy) Timeout() bool   { return false }
+
+type flaky struct {
+	net.Listener
+	failures atomic.Int32
+}
+
+func (f *flaky) Accept() (net.Conn, error) {
+	if f.failures.Add(-1) >= 0 {
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: busy{}}
+	}
+	return f.Listener.Accept()
+}
+
+func TestTemporaryAcceptError(t *testing.T) {
+	base := &flaky{Listener: listen(t)}
+	base.failures.Store(3)
+	ln, err := NewListener(base, loopback())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	client(t, ln.Addr().String(), append(v4(), "ok"...))
+	conn, err := ln.Accept()
+	if err != nil {
+		t.Fatal("temporary accept error closed the listener:", err)
+	}
+	defer conn.Close()
+	if base.failures.Load() >= 0 || conn.RemoteAddr().String() != "192.0.2.12:52714" {
+		t.Fatal(base.failures.Load(), conn.RemoteAddr())
+	}
+}
+
+func TestCopyFastPath(t *testing.T) {
+	ln, err := NewListener(listen(t), loopback())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	peer := client(t, ln.Addr().String(), append(v4(), "ping"...))
+	conn, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, ok := conn.(io.ReaderFrom); !ok {
+		t.Fatal("no ReadFrom")
+	}
+	if n, e := io.Copy(conn, strings.NewReader("pong")); e != nil || n != 4 {
+		t.Fatal(n, e)
+	}
+	b := make([]byte, 4)
+	if _, e := io.ReadFull(peer, b); e != nil || string(b) != "pong" {
+		t.Fatal(e, string(b))
+	}
+	_ = peer.(*net.TCPConn).CloseWrite()
+	var got bytes.Buffer
+	if n, e := io.Copy(&got, conn); e != nil || n != 4 || got.String() != "ping" {
+		t.Fatal(n, e, got.String())
+	}
+	a, b2 := net.Pipe()
+	defer a.Close()
+	defer b2.Close()
+	wrapped := &Conn{Conn: a}
+	go func() { _, _ = io.Copy(wrapped, strings.NewReader("pipe")); _ = a.Close() }()
+	if n, e := io.Copy(&got, &Conn{Conn: b2}); e != nil || n != 4 || !strings.HasSuffix(got.String(), "pipe") {
+		t.Fatal(n, e, got.String())
 	}
 }
 

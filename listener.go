@@ -3,6 +3,7 @@ package proxyproto
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"slices"
@@ -18,6 +19,11 @@ type Config struct {
 	DestinationPort uint16
 	Timeout         time.Duration
 	MaxPending      int
+	// AllowLocal accepts the LOCAL command that proxies send for their own
+	// health checks. Such a connection reports the proxy as its remote
+	// address and skips the DestinationPort check. Never give it the rights
+	// of a forwarded client.
+	AllowLocal bool
 }
 
 func (cfg Config) prepare() (Config, error) {
@@ -44,15 +50,37 @@ func (cfg Config) prepare() (Config, error) {
 type Conn struct {
 	net.Conn
 	header Header
+	local  bool
 }
 
 func (c *Conn) RemoteAddr() net.Addr { return net.TCPAddrFromAddrPort(c.header.Source) }
 
+// ReadFrom lets io.Copy use the fast path of the backend socket.
+func (c *Conn) ReadFrom(r io.Reader) (int64, error) {
+	if rf, ok := c.Conn.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(struct{ io.Writer }{c.Conn}, r)
+}
+
+// WriteTo lets io.Copy use the fast path of the backend socket.
+func (c *Conn) WriteTo(w io.Writer) (int64, error) {
+	if wt, ok := c.Conn.(io.WriterTo); ok {
+		return wt.WriteTo(w)
+	}
+	return io.Copy(w, struct{ io.Reader }{c.Conn})
+}
+
 // ProxyAddr returns the actual network peer.
 func (c *Conn) ProxyAddr() net.Addr { return c.Conn.RemoteAddr() }
 
-// Header returns the original public connection endpoints.
+// Header returns the original public connection endpoints. For a LOCAL
+// connection these are the endpoints of the backend socket itself.
 func (c *Conn) Header() Header { return c.header }
+
+// Local reports whether the proxy opened the connection on its own behalf
+// with the LOCAL command, for example as a health check.
+func (c *Conn) Local() bool { return c.local }
 
 // Accept validates an already accepted connection and reads its header.
 // The caller owns the connection and must close it on failure. A read
@@ -76,17 +104,25 @@ func (cfg Config) accept(c net.Conn) (*Conn, error) {
 	if e := c.SetReadDeadline(time.Now().Add(cfg.Timeout)); e != nil {
 		return nil, e
 	}
-	h, e := ReadV2(c)
+	h, local, e := readV2(c)
 	if e != nil {
 		return nil, e
 	}
-	if cfg.DestinationPort != 0 && cfg.DestinationPort != h.Destination.Port() {
+	switch {
+	case local && !cfg.AllowLocal:
+		return nil, ErrHeader
+	case local:
+		h.Source = netip.AddrPortFrom(ip, peer.AddrPort().Port())
+		if own, ok := c.LocalAddr().(*net.TCPAddr); ok && own != nil {
+			h.Destination = netip.AddrPortFrom(own.AddrPort().Addr().Unmap(), own.AddrPort().Port())
+		}
+	case cfg.DestinationPort != 0 && cfg.DestinationPort != h.Destination.Port():
 		return nil, ErrPort
 	}
 	if e = c.SetReadDeadline(time.Time{}); e != nil {
 		return nil, e
 	}
-	return &Conn{Conn: c, header: h}, nil
+	return &Conn{Conn: c, header: h, local: local}, nil
 }
 
 // Listener runs bounded header reads before handing connections to servers.
@@ -113,6 +149,7 @@ func NewListener(base net.Listener, cfg Config) (*Listener, error) {
 }
 func (l *Listener) serve(cfg Config) {
 	slots := make(chan struct{}, cfg.MaxPending)
+	var delay time.Duration
 	for {
 		select {
 		case <-l.ctx.Done():
@@ -121,9 +158,22 @@ func (l *Listener) serve(cfg Config) {
 		}
 		sock, e := l.base.Accept()
 		if e != nil {
-			l.closeWith(e)
-			return
+			<-slots
+			if !temporary(e) {
+				l.closeWith(e)
+				return
+			}
+			// Out of descriptors or a similar passing condition: wait and
+			// accept again instead of closing the listener for good.
+			delay = min(max(2*delay, 5*time.Millisecond), time.Second)
+			select {
+			case <-l.ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			continue
 		}
+		delay = 0
 		go func() {
 			defer func() { <-slots }()
 			stop := context.AfterFunc(l.ctx, func() { _ = sock.Close() })
@@ -139,6 +189,17 @@ func (l *Listener) serve(cfg Config) {
 			}
 		}()
 	}
+}
+
+// temporary reports whether a failed accept may succeed when repeated.
+// An expired listener deadline stays expired and is not retried.
+func temporary(err error) bool {
+	var timeout interface{ Timeout() bool }
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return false
+	}
+	var passing interface{ Temporary() bool }
+	return errors.As(err, &passing) && passing.Temporary()
 }
 func (l *Listener) closeWith(reason error) error {
 	err := net.ErrClosed

@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-29
+
+### Added
+- `Config.AllowLocal` and `Conn.Local` for health checks sent with the LOCAL command.
+- `Conn.ReadFrom` and `Conn.WriteTo` keep the fast copy path of the backend socket.
+
+### Fixed
+- A passing accept failure, such as a lack of file descriptors, no longer closes the listener.
+- IPv4-mapped IPv6 addresses from a proxy on a dual-stack socket are accepted and reported as IPv4.
+
 ## [1.0.0] - 2026-12-23
 
 First release.

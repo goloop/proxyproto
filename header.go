@@ -32,17 +32,40 @@ type Header struct {
 // ReadV2 reads one PROXY command for IPv4 or IPv6 TCP. It consumes the
 // preface only, even when protocol data arrived in the same packet. It
 // rejects LOCAL, datagram, unknown families and headers above 4 KiB.
+// IPv4-mapped IPv6 addresses are reported as plain IPv4.
 // Check the proxy's actual address before calling this function.
 func ReadV2(r io.Reader) (Header, error) {
-	var h Header
+	h, local, err := readV2(r)
+	if err == nil && local {
+		return Header{}, ErrHeader
+	}
+	return h, err
+}
+
+// readV2 also accepts the LOCAL command. Its address block and TLVs are
+// consumed and ignored, and the returned header is empty.
+func readV2(r io.Reader) (h Header, local bool, err error) {
 	var head [16]byte
 	if _, err := io.ReadFull(r, head[:]); err != nil {
-		return h, err
+		return h, false, err
 	}
-	if string(head[:12]) != signature || head[12] != 0x21 {
-		return h, ErrHeader
+	if string(head[:12]) != signature || head[12] != 0x21 && head[12] != 0x20 {
+		return h, false, ErrHeader
 	}
 	size := int(binary.BigEndian.Uint16(head[14:]))
+	if size > maxHeader-len(head) {
+		return h, false, ErrHeader
+	}
+	if head[12] == 0x20 {
+		_, err = io.CopyN(io.Discard, r, int64(size))
+		return h, err == nil, err
+	}
+	h, err = readProxy(r, head, size)
+	return h, false, err
+}
+
+func readProxy(r io.Reader, head [16]byte, size int) (Header, error) {
+	var h Header
 	var width int
 	switch head[13] {
 	case 0x11:
@@ -53,7 +76,7 @@ func ReadV2(r io.Reader) (Header, error) {
 		return h, ErrHeader
 	}
 	addrLen := 2*width + 4
-	if size < addrLen || size > maxHeader-len(head) {
+	if size < addrLen {
 		return h, ErrHeader
 	}
 	payload := make([]byte, size)
@@ -62,6 +85,8 @@ func ReadV2(r io.Reader) (Header, error) {
 	}
 	src, _ := netip.AddrFromSlice(payload[:width])
 	dst, _ := netip.AddrFromSlice(payload[width : width*2])
+	// A proxy on a dual-stack socket reports IPv4 clients in mapped form.
+	src, dst = src.Unmap(), dst.Unmap()
 	sport := binary.BigEndian.Uint16(payload[width*2:])
 	dport := binary.BigEndian.Uint16(payload[width*2+2:])
 	if sport == 0 || dport == 0 || !unicast(src) || !unicast(dst) {
@@ -96,5 +121,5 @@ func ReadV2(r io.Reader) (Header, error) {
 }
 
 func unicast(a netip.Addr) bool {
-	return !a.Is4In6() && (a.IsGlobalUnicast() || a.IsLoopback() || a.IsLinkLocalUnicast())
+	return a.IsGlobalUnicast() || a.IsLoopback() || a.IsLinkLocalUnicast()
 }

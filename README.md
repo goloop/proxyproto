@@ -7,8 +7,9 @@
 ## Features
 
 - **Explicit trust** with allowlisted upstream addresses and an optional destination port.
-- **IPv4 and IPv6** with bounded binary headers and CRC32C validation.
-- **Concurrent handshakes** with a deadline and a limit on pending clients.
+- **IPv4 and IPv6** with bounded binary headers, CRC32C validation and IPv4-mapped addresses reported as IPv4.
+- **Health checks** with opt-in support for the LOCAL command.
+- **Concurrent handshakes** with a deadline, a limit on pending clients and retries after passing accept failures.
 - **Standard interfaces** with net.Listener and net.Conn for SMTP, IMAP, TLS and other TCP servers.
 
 ## Installation
@@ -68,6 +69,6 @@ Before submitting a change, run `go test -race ./...`, `go vet ./...` and `gofmt
 
 MIT - [LICENSE](LICENSE).
 
-## Release v1.0.0
+## Release v1.1.0
 
-First release.
+Accept IPv4-mapped addresses and opt-in LOCAL health checks, and keep the listener open after passing accept failures.
